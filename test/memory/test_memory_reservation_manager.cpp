@@ -661,6 +661,7 @@ SCENARIO("Host Reservation", "[memory_space][host_reservation]")
 namespace {
 
 using cucascade::test::becomes_ready;
+using cucascade::test::eventually;
 using cucascade::test::run_detached;
 using cucascade::test::stays_blocked;
 
@@ -699,7 +700,15 @@ std::future<held_reservation> request_detached(std::shared_ptr<memory_reservatio
   });
 }
 
-std::future<held_reservation> make_reservation_detached(std::shared_ptr<memory_space> space,
+/// A memory_space that exposes whether a caller is blocked in make_reservation.
+class probed_memory_space : public memory_space {
+ public:
+  using memory_space::memory_space;
+
+  [[nodiscard]] bool has_waiters() const { return _notification_channel->has_waiters(); }
+};
+
+std::future<held_reservation> make_reservation_detached(std::shared_ptr<probed_memory_space> space,
                                                         std::size_t size)
 {
   return run_detached([space = std::move(space), size] {
@@ -803,42 +812,107 @@ TEST_CASE("manager shutdown wakes every blocked request_reservation",
   }
 }
 
-TEST_CASE("make_reservation wakes a blocked caller that fits behind one that does not",
+TEST_CASE("make_reservation serves blocked callers in FIFO order",
           "[memory_space][blocking_reservation][threading]")
 {
-  auto space = std::make_shared<memory_space>(make_wait_host_config());
+  constexpr std::size_t request_size = wait_capacity - wait_block_size;
+  auto space = std::make_shared<probed_memory_space>(make_wait_host_config());
   // Held throughout so that waiters are woken by releases rather than by having no
   // outstanding reservation to wait for.
   auto anchor = space->make_reservation_or_null(wait_block_size);
-  auto rest   = space->make_reservation_or_null(wait_capacity - 2 * wait_block_size);
-  auto small  = space->make_reservation_or_null(wait_block_size);
+  auto full   = space->make_reservation_or_null(request_size);
   REQUIRE(anchor != nullptr);
-  REQUIRE(rest != nullptr);
-  REQUIRE(small != nullptr);
+  REQUIRE(full != nullptr);
 
-  auto large = make_reservation_detached(space, wait_capacity);
-  CHECK(stays_blocked(large));
-  auto fits = make_reservation_detached(space, wait_block_size);
-  CHECK(stays_blocked(fits));
+  auto first = make_reservation_detached(space, request_size);
+  REQUIRE(eventually([&] { return space->has_waiters(); }));
+  auto second = make_reservation_detached(space, request_size);
+  CHECK(stays_blocked(first));
+  CHECK(stays_blocked(second));
 
-  // Frees enough for the second caller only.
-  small.reset();
-  REQUIRE(becomes_ready(fits));
-  auto fits_res = fits.get().res;
-  REQUIRE(fits_res != nullptr);
-  CHECK(fits_res->size() == wait_block_size);
-  CHECK(stays_blocked(large));
+  full.reset();
+  REQUIRE(becomes_ready(first));
+  auto first_res = first.get().res;
+  REQUIRE(first_res != nullptr);
+  CHECK(first_res->size() == request_size);
+  CHECK(stays_blocked(second));
 
-  fits_res.reset();
-  rest.reset();
-  anchor.reset();
-  REQUIRE(becomes_ready(large));
-  auto large_res = large.get().res;
-  REQUIRE(large_res != nullptr);
-  CHECK(large_res->size() == wait_capacity);
+  first_res.reset();
+  REQUIRE(becomes_ready(second));
+  auto second_res = second.get().res;
+  REQUIRE(second_res != nullptr);
+  CHECK(second_res->size() == request_size);
 }
 
-TEST_CASE("request_reservation grants available memory to a caller that already holds some",
+TEST_CASE("make_reservation does not let a new caller bypass a blocked caller",
+          "[memory_space][blocking_reservation][threading]")
+{
+  constexpr std::size_t large_size = wait_capacity - wait_block_size;
+  auto space                       = std::make_shared<probed_memory_space>(make_wait_host_config());
+  auto anchor                      = space->make_reservation_or_null(wait_block_size);
+  auto large                       = space->make_reservation_or_null(large_size - wait_block_size);
+  auto small                       = space->make_reservation_or_null(wait_block_size);
+  REQUIRE(anchor != nullptr);
+  REQUIRE(large != nullptr);
+  REQUIRE(small != nullptr);
+
+  auto blocked = make_reservation_detached(space, large_size);
+  REQUIRE(eventually([&] { return space->has_waiters(); }));
+
+  // Frees enough for a new small request, but not for the blocked one.
+  small.reset();
+  CHECK(stays_blocked(blocked));
+  REQUIRE(space->get_available_memory() == wait_block_size);
+
+  auto newcomer = make_reservation_detached(space, wait_block_size);
+  CHECK(stays_blocked(newcomer));
+
+  large.reset();
+  REQUIRE(becomes_ready(blocked));
+  auto blocked_res = blocked.get().res;
+  REQUIRE(blocked_res != nullptr);
+  CHECK(blocked_res->size() == large_size);
+  CHECK(stays_blocked(newcomer));
+
+  blocked_res.reset();
+  REQUIRE(becomes_ready(newcomer));
+  auto newcomer_res = newcomer.get().res;
+  REQUIRE(newcomer_res != nullptr);
+  CHECK(newcomer_res->size() == wait_block_size);
+}
+
+TEST_CASE("make_reservation keeps FIFO order when the last reservation is released",
+          "[memory_space][blocking_reservation][threading]")
+{
+  auto space = std::make_shared<probed_memory_space>(make_wait_host_config());
+  auto full  = space->make_reservation_or_null(wait_capacity);
+  REQUIRE(full != nullptr);
+
+  auto first = make_reservation_detached(space, wait_capacity);
+  REQUIRE(eventually([&] { return space->has_waiters(); }));
+  auto second = make_reservation_detached(space, wait_block_size);
+  CHECK(stays_blocked(first));
+  CHECK(stays_blocked(second));
+
+  full.reset();
+  REQUIRE(becomes_ready(first));
+  auto first_res = first.get().res;
+  REQUIRE(first_res != nullptr);
+  CHECK(first_res->size() == wait_capacity);
+  CHECK(stays_blocked(second));
+
+  first_res.reset();
+  REQUIRE(becomes_ready(second));
+  auto second_res = second.get().res;
+  REQUIRE(second_res != nullptr);
+  CHECK(second_res->size() == wait_block_size);
+}
+
+// Known limitation of FIFO ordering: a caller that holds memory on a space and blocks for more
+// queues behind a waiter that needs the memory it holds, so neither can proceed. Callers must not
+// block on a space while holding a reservation on it. This test pins down that behaviour and
+// breaks the deadlock with a shutdown.
+TEST_CASE("request_reservation deadlocks a caller that holds memory behind a blocked caller",
           "[memory_space][blocking_reservation][threading]")
 {
   auto manager = make_host_only_manager();
@@ -852,20 +926,16 @@ TEST_CASE("request_reservation grants available memory to a caller that already 
   auto b = request_detached(manager, host, wait_capacity);
   CHECK(stays_blocked(b));
 
-  // A asks for one more block while seven are free: it must not wait for B.
+  // A asks for one more block while seven are free, but queues behind B.
   auto a_second = request_detached(manager, host, wait_block_size);
-  REQUIRE(becomes_ready(a_second));
-  auto a_second_res = a_second.get().res;
-  REQUIRE(a_second_res != nullptr);
-  CHECK(a_second_res->size() == wait_block_size);
+  CHECK(stays_blocked(a_second));
   CHECK(stays_blocked(b));
 
-  a_first_res.reset();
-  a_second_res.reset();
+  manager->shutdown();
+  REQUIRE(becomes_ready(a_second));
+  CHECK(a_second.get().res == nullptr);
   REQUIRE(becomes_ready(b));
-  auto b_res = b.get().res;
-  REQUIRE(b_res != nullptr);
-  CHECK(b_res->size() == wait_capacity);
+  CHECK(b.get().res == nullptr);
 }
 
 TEST_CASE("make_reservation_upto rounds host reservations up to a whole block", "[memory_space]")

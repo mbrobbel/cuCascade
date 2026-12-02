@@ -415,7 +415,7 @@ reservation_aware_resource_adaptor          memory_space::make_reservation()
          | -> arena destructor                        |
          | -> event_notifier::post()                  |
          | -> notification_channel::notify()          |
-         |                                  --------> | every waiter wakes up
+         |                                  --------> | head waiter wakes up
          |                                            | retries reservation request
 ```
 
@@ -423,9 +423,13 @@ reservation_aware_resource_adaptor          memory_space::make_reservation()
 of each candidate space; it returns `nullptr` when the strategy yields no candidate or every
 candidate shuts down.
 
+Blocked callers of a memory space are served in FIFO order, and a new blocking caller does not
+bypass callers that are already waiting. A caller must therefore not block on a space while it
+holds a reservation on that space: it queues behind waiters that may need the memory it holds.
+
 Key types:
-- `notification_channel` -- shared channel with mutex/CV; `notify()` wakes every waiter, `shutdown()` stops the channel
-- `notification_channel::scoped_waiter` -- a blocking caller's handle: create it before checking for memory, then call `wait()` after each failed check
+- `notification_channel` -- shared channel with mutex/CV; keeps blocked callers in a FIFO wait list; `notify()` and `IDLE` go to the head waiter, `shutdown()` wakes every waiter
+- `notification_channel::scoped_waiter` -- a blocking caller's place in the wait list: create it once, retry while it is the head, and call `wait()` after each failed retry
 - `event_notifier` -- lightweight handle that posts a notification on the channel
 - `notify_on_exit` -- RAII wrapper that invokes the notifier in its destructor
 - `wait_status` -- `IDLE` (no outstanding reservation can notify), `NOTIFIED` (reservation freed), `SHUTDOWN` (system stopping)
